@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>BLSトレーナー（看護学生向け）</title>
   <style>
     /* =========================================
@@ -705,7 +705,7 @@
       <div class="app-title-row">
         <h1 class="app-title">
           BLSトレーナー
-          <span class="badge-pro">看護学生向け</span>
+          <span class="badge-pro">看護学生向け・対象：成人</span>
         </h1>
       </div>
       <nav class="tab-nav" aria-label="モード切替">
@@ -746,7 +746,7 @@
           <p class="quiz-q">「死戦期呼吸（あえぎ呼吸）」が見られた場合、どう判断しますか？</p>
           <div class="quiz-actions">
             <button type="button" class="btn btn-outline btn-sm" id="quiz-yes">呼吸あり</button>
-            <button type="button" class="btn btn-primary btn-sm" id="quiz-no">呼吸なし</button>
+            <button type="button" class="btn btn-outline btn-sm" id="quiz-no">呼吸なし</button>
           </div>
           <div id="quiz-result" class="quiz-result"></div>
         </div>
@@ -831,12 +831,13 @@
           <button type="button" class="btn btn-coral btn-block" id="btn-aed-mode">
             ⚡ AED解析へ（中断タイマー）
           </button>
+          <button type="button" class="btn btn-outline btn-block" id="btn-reset-all">↺ 全体リセット</button>
         </div>
 
         <!-- AED中断ストップウォッチ -->
         <div id="aed-box" class="aed-box">
           <div style="font-size: 0.9rem; font-weight: 800; color: var(--coral-dark);">
-            胸骨圧迫 中断時間（目標：10秒以内）
+            胸骨圧迫 中断時間（可能な限り短く）
           </div>
           <div class="aed-stopwatch" id="aed-stopwatch">0.0 秒</div>
           <div class="aed-warn" id="aed-warn"></div>
@@ -942,9 +943,9 @@
         points: [
           '確認時間は「5秒以上、10秒以内」に収める',
           '呼吸・脈拍がわからない、自信がない場合は「心停止」と判断して直ちに胸骨圧迫へ移行する',
-          '死戦期呼吸（あえぎ呼吸）は「呼吸なし」と判断する'
+          '普段どおりの呼吸はないが脈拍が確実に触れる場合は、気道を確保して人工呼吸（約6秒に1回）。約2分ごとに脈拍を確認し、触れなくなったら胸骨圧迫を開始する'
         ],
-        mistake: '確認に10秒以上かけてしまい、胸骨圧迫の開始が遅れる。また「死戦期呼吸」を見て「呼吸あり」と誤認してしまう。',
+        mistake: '確認に10秒以上かけてしまい、胸骨圧迫の開始が遅れる。',
         hasQuiz: true
       },
       {
@@ -1055,232 +1056,221 @@
     /* =========================================
        2. 実技タイマー (CPR Metronome & 2-min)
        ========================================= */
-    let audioCtx = null;
-    let isMuted = false;
-    let isRunning = false;
-    let isAedMode = false;
+    const $ = id => document.getElementById(id);
+    const pulseCircle = $('pulse-circle'), pulseMain = $('pulse-main'), pulseSub = $('pulse-sub');
+    const cycleAlert = $('cycle-alert'), btnStartStop = $('btn-start-stop'), aedBox = $('aed-box');
 
-    let targetBpm = 110;
-    let countMode = 'only'; // 'only' or '30-2'
-    let compressionCount = 0;
-    let breathBeatLeft = 0;
-
-    let metronomeTimer = null;
-    let secTimer = null;
-    let aedTimer = null;
-
-    let cycleSecondsLeft = 120;
-    let totalElapsedSeconds = 0;
-    let aedStartTime = 0;
-
-    const pulseCircle = document.getElementById('pulse-circle');
-    const pulseMain = document.getElementById('pulse-main');
-    const pulseSub = document.getElementById('pulse-sub');
-    const cycleCountdownEl = document.getElementById('cycle-countdown');
-    const totalElapsedEl = document.getElementById('total-elapsed');
-    const cycleAlert = document.getElementById('cycle-alert');
-    const btnStartStop = document.getElementById('btn-start-stop');
-    const btnAedMode = document.getElementById('btn-aed-mode');
-    const btnMuteToggle = document.getElementById('btn-mute-toggle');
-    const aedBox = document.getElementById('aed-box');
-    const aedStopwatchEl = document.getElementById('aed-stopwatch');
-    const aedWarnEl = document.getElementById('aed-warn');
+    let audioCtx = null, isMuted = false, targetBpm = 110, countMode = 'only';
+    let state = 'idle'; // idle / run / paused / aed
+    let count = 0, startAt = 0, cycleAt = 0, stopAt = 0, afterAed = false, alerted = false;
+    let scheduler = null, nextTime = 0, nextType = 'push', queued = 0, pending = [], wakeLock = null;
 
     function initAudio() {
-      if (!audioCtx) {
-        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-        if (AudioContextClass) {
-          audioCtx = new AudioContextClass();
-        }
-      }
-      if (audioCtx && audioCtx.state === 'suspended') {
-        audioCtx.resume();
-      }
+      const C = window.AudioContext || window.webkitAudioContext;
+      if (!audioCtx && C) audioCtx = new C();
+      if (audioCtx && audioCtx.state !== 'running') audioCtx.resume();
     }
+    const clock = () => audioCtx ? audioCtx.currentTime : performance.now() / 1000;
 
-    function playBeep(freq = 880, duration = 0.045) {
-      if (isMuted || !audioCtx) return;
-      const osc = audioCtx.createOscillator();
-      const gain = audioCtx.createGain();
-      osc.type = 'sine';
+    function beep(freq, duration, at) {
+      if (isMuted || !audioCtx) return null;
+      const t = at || audioCtx.currentTime;
+      const osc = audioCtx.createOscillator(), gain = audioCtx.createGain();
       osc.frequency.value = freq;
-      gain.gain.setValueAtTime(0.18, audioCtx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + duration);
+      gain.gain.setValueAtTime(0.18, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + duration);
       osc.connect(gain);
       gain.connect(audioCtx.destination);
-      osc.start();
-      osc.stop(audioCtx.currentTime + duration);
+      osc.start(t);
+      osc.stop(t + duration);
+      return osc;
     }
 
-    function formatMMSS(sec) {
-      const m = String(Math.floor(sec / 60)).padStart(2, '0');
-      const s = String(sec % 60).padStart(2, '0');
-      return `${m}:${s}`;
+    function queue(type, t) {
+      const e = { type };
+      e.osc = type === 'push' ? beep(880, 0.045, t) : beep(520, 0.25, t);
+      e.timer = setTimeout(() => show(type), Math.max(0, (t - clock()) * 1000));
+      pending.push(e);
+      if (pending.length > 8) pending.shift();
     }
 
-    function updateTimerDisplays() {
-      cycleCountdownEl.textContent = formatMMSS(Math.max(0, cycleSecondsLeft));
-      totalElapsedEl.textContent = formatMMSS(totalElapsedSeconds);
-    }
-
-    function triggerBeat() {
-      if (countMode === '30-2') {
-        if (breathBeatLeft > 0) {
-          // 人工呼吸 2回ガイド中
-          pulseCircle.classList.add('breath-mode');
-          pulseCircle.classList.remove('flash');
-          pulseMain.textContent = '人工呼吸';
-          pulseSub.textContent = '2回（胸の上がり確認）';
-          breathBeatLeft--;
-          playBeep(520, 0.08);
-          if (breathBeatLeft === 0) {
-            compressionCount = 0;
-          }
-          return;
+    // 音は Web Audio の時刻で先読み予約する
+    function schedule() {
+      if (nextTime < clock() - 0.1) nextTime = clock();
+      while (nextTime < clock() + 0.15) {
+        queue(nextType, nextTime);
+        const beat = 60 / targetBpm;
+        if (nextType === 'push') {
+          queued++;
+          nextTime += beat;
+          if (countMode === '30-2' && queued % 30 === 0) nextType = 'breath1';
+        } else {
+          nextTime += 3; // 人工呼吸は1回3秒、計約6秒
+          nextType = nextType === 'breath1' ? 'breath2' : 'push';
         }
-        pulseCircle.classList.remove('breath-mode');
-        compressionCount++;
-        pulseMain.textContent = `${compressionCount}`;
-        pulseSub.textContent = `/ 30 回 (${targetBpm} BPM)`;
-        if (compressionCount >= 30) {
-          breathBeatLeft = 4; // 約2秒強の人工呼吸プロンプト
-        }
-      } else {
-        pulseCircle.classList.remove('breath-mode');
-        compressionCount++;
-        pulseMain.textContent = `${compressionCount}`;
-        pulseSub.textContent = `連続圧迫 (${targetBpm} BPM)`;
       }
-
-      // 視覚フラッシュ + ビープ音
-      pulseCircle.classList.add('flash');
-      playBeep(880, 0.045);
-      setTimeout(() => {
-        pulseCircle.classList.remove('flash');
-      }, 90);
     }
 
-    function startMetronomeInterval() {
-      clearInterval(metronomeTimer);
-      const intervalMs = Math.round(60000 / targetBpm);
-      triggerBeat();
-      metronomeTimer = setInterval(triggerBeat, intervalMs);
+    function show(type) {
+      if (state !== 'run') return;
+      if (type === 'push') {
+        stopAt = 0;
+        aedBox.classList.remove('show');
+        pulseCircle.classList.remove('breath-mode');
+        count++;
+        const n = countMode === '30-2' ? (count - 1) % 30 + 1 : count;
+        pulseMain.textContent = n;
+        pulseSub.textContent = countMode === '30-2' ? `/ 30 回 (${targetBpm} BPM)` : `連続圧迫 (${targetBpm} BPM)`;
+        pulseCircle.classList.add('flash');
+        setTimeout(() => pulseCircle.classList.remove('flash'), 90);
+      } else {
+        if (!stopAt) stopAt = Date.now();
+        aedBox.classList.add('show');
+        pulseCircle.classList.add('breath-mode');
+        pulseMain.textContent = type === 'breath1' ? '1回目' : '2回目';
+        pulseSub.textContent = '人工呼吸（胸の上がり確認）';
+      }
     }
 
-    function startSecondsInterval() {
-      clearInterval(secTimer);
-      secTimer = setInterval(() => {
-        totalElapsedSeconds++;
-        if (cycleSecondsLeft > 0) {
-          cycleSecondsLeft--;
-          if (cycleSecondsLeft === 0) {
-            cycleAlert.classList.add('show');
-            playBeep(660, 0.25);
-          }
+    function silence() {
+      clearInterval(scheduler);
+      pending.forEach(e => {
+        clearTimeout(e.timer);
+        if (e.osc) { try { e.osc.stop(); } catch {} }
+      });
+      pending = [];
+      pulseCircle.classList.remove('flash', 'breath-mode');
+    }
+
+    function setButton(running) {
+      btnStartStop.textContent = running ? '⏸ 一時停止' : '▶ スタート';
+      btnStartStop.classList.toggle('btn-primary', !running);
+      btnStartStop.classList.toggle('btn-outline', running);
+    }
+
+    async function keepAwake() {
+      try {
+        if ('wakeLock' in navigator && (!wakeLock || wakeLock.released)) {
+          wakeLock = await navigator.wakeLock.request('screen');
         }
-        updateTimerDisplays();
-      }, 1000);
+      } catch {}
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && state !== 'idle') keepAwake();
+    });
+
+    function begin() {
+      initAudio();
+      keepAwake();
+      if (!startAt) startAt = cycleAt = Date.now();
     }
 
     function startCPR() {
-      initAudio();
-      isRunning = true;
-      isAedMode = false;
-      pulseCircle.classList.remove('aed-mode');
+      silence();
+      begin();
+      if (afterAed) {
+        afterAed = false;
+        count = 0;
+        cycleAt = Date.now();
+        alerted = false;
+        cycleAlert.classList.remove('show');
+      }
+      state = 'run';
+      stopAt = 0;
       aedBox.classList.remove('show');
-      clearInterval(aedTimer);
-
-      btnStartStop.textContent = '⏸ 一時停止';
-      btnStartStop.classList.remove('btn-primary');
-      btnStartStop.classList.add('btn-outline');
-
-      startMetronomeInterval();
-      startSecondsInterval();
+      pulseCircle.classList.remove('aed-mode');
+      setButton(true);
+      queued = count;
+      nextType = 'push';
+      nextTime = clock() + 0.05;
+      schedule();
+      scheduler = setInterval(schedule, 25);
     }
 
-    function stopCPR() {
-      isRunning = false;
-      clearInterval(metronomeTimer);
-      clearInterval(secTimer);
-      pulseCircle.classList.remove('flash');
-
-      btnStartStop.textContent = '▶ スタート';
-      btnStartStop.classList.add('btn-primary');
-      btnStartStop.classList.remove('btn-outline');
+    function interrupt(newState, main, sub) {
+      silence();
+      state = newState;
+      if (!stopAt) stopAt = Date.now();
+      aedBox.classList.add('show');
+      setButton(false);
+      pulseMain.textContent = main;
+      pulseSub.textContent = sub;
+      render();
     }
 
     btnStartStop.addEventListener('click', () => {
-      if (isRunning) {
-        stopCPR();
-      } else {
-        startCPR();
-      }
+      if (state === 'run') interrupt('paused', '停止', '一時停止中');
+      else startCPR();
     });
-
-    // AED解析（中断タイマー）
-    btnAedMode.addEventListener('click', () => {
-      initAudio();
-      stopCPR();
-      isAedMode = true;
-      pulseCircle.classList.remove('breath-mode');
+    $('btn-resume-cpr').addEventListener('click', startCPR);
+    $('btn-aed-mode').addEventListener('click', () => {
+      if (state === 'aed') return;
+      begin();
+      afterAed = true;
       pulseCircle.classList.add('aed-mode');
-      pulseMain.textContent = 'AED';
-      pulseSub.textContent = '全員離れて！解析中';
-
-      aedBox.classList.add('show');
-      aedStartTime = Date.now();
-      aedWarnEl.textContent = '';
-      clearInterval(aedTimer);
-      aedTimer = setInterval(() => {
-        const diff = (Date.now() - aedStartTime) / 1000;
-        aedStopwatchEl.textContent = `${diff.toFixed(1)} 秒`;
-        if (diff >= 10) {
-          aedWarnEl.textContent = '⚠ 10秒超過！できるだけ早く圧迫を再開';
-        }
-      }, 100);
+      interrupt('aed', 'AED', '全員離れて！解析中');
     });
 
-    document.getElementById('btn-resume-cpr').addEventListener('click', () => {
-      compressionCount = 0;
-      breathBeatLeft = 0;
-      startCPR();
-    });
+    const mmss = sec => `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
 
-    document.getElementById('btn-reset-cycle').addEventListener('click', () => {
-      cycleSecondsLeft = 120;
+    function render() {
+      const now = Date.now();
+      const total = startAt ? Math.floor((now - startAt) / 1000) : 0;
+      const left = startAt ? Math.max(0, 120 - Math.floor((now - cycleAt) / 1000)) : 120;
+      $('total-elapsed').textContent = mmss(total);
+      $('cycle-countdown').textContent = mmss(left);
+      $('aed-stopwatch').textContent = `${(stopAt ? (now - stopAt) / 1000 : 0).toFixed(1)} 秒`;
+      if (left === 0 && !alerted) {
+        alerted = true;
+        cycleAlert.classList.add('show');
+        beep(660, 0.25);
+      }
+    }
+    setInterval(render, 100);
+
+    $('btn-reset-cycle').addEventListener('click', () => {
+      cycleAt = Date.now();
+      alerted = false;
       cycleAlert.classList.remove('show');
-      updateTimerDisplays();
+      render();
     });
 
-    // BPM切替
+    $('btn-reset-all').addEventListener('click', () => {
+      silence();
+      state = 'idle';
+      count = startAt = cycleAt = stopAt = 0;
+      afterAed = alerted = false;
+      cycleAlert.classList.remove('show');
+      aedBox.classList.remove('show');
+      pulseCircle.classList.remove('aed-mode');
+      pulseMain.textContent = 'READY';
+      pulseSub.textContent = `${targetBpm} 回/分`;
+      setButton(false);
+      if (wakeLock) wakeLock.release().catch(() => {});
+      wakeLock = null;
+      render();
+    });
+
     document.querySelectorAll('#bpm-selector .seg-btn').forEach(btn => {
       btn.addEventListener('click', () => {
-        document.querySelectorAll('#bpm-selector .seg-btn').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
+        document.querySelectorAll('#bpm-selector .seg-btn').forEach(b => b.classList.toggle('active', b === btn));
         targetBpm = Number(btn.dataset.bpm);
-        if (!isRunning && !isAedMode) {
-          pulseSub.textContent = `${targetBpm} 回/分`;
-        } else if (isRunning) {
-          startMetronomeInterval();
-        }
+        if (state === 'idle') pulseSub.textContent = `${targetBpm} 回/分`;
       });
     });
 
-    // カウントモード切替
     document.querySelectorAll('#mode-selector .seg-btn').forEach(btn => {
       btn.addEventListener('click', () => {
-        document.querySelectorAll('#mode-selector .seg-btn').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
+        document.querySelectorAll('#mode-selector .seg-btn').forEach(b => b.classList.toggle('active', b === btn));
         countMode = btn.dataset.mode;
-        compressionCount = 0;
-        breathBeatLeft = 0;
+        count = 0;
+        if (state === 'run') startCPR();
       });
     });
 
-    // ミュート切替
-    btnMuteToggle.addEventListener('click', () => {
+    $('btn-mute-toggle').addEventListener('click', e => {
       isMuted = !isMuted;
-      btnMuteToggle.textContent = isMuted ? '🔇 消音中' : '🔊 音あり';
+      e.currentTarget.textContent = isMuted ? '🔇 消音中' : '🔊 音あり';
     });
 
     /* =========================================
@@ -1342,7 +1332,7 @@
       '死戦期呼吸を「呼吸なし」と判断できた',
       '100〜120回/分のテンポを維持できた',
       '胸骨圧迫の解除（リコイル）を意識できた',
-      '圧迫の中断を最小限（10秒以内）に抑えられた',
+      '圧迫の中断を可能な限り短くできた',
       'AED解析・ショック時に周囲の安全確認（離れて！）ができた'
     ];
 
